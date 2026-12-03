@@ -179,9 +179,9 @@ pub fn clipboard_revision() -> isize {
 }
 
 /// Runs `work` with the clipboard open. Another app may hold it for a moment, so this waits
-/// a little for it. None when it stayed held.
+/// up to half a second for it. None when it stayed held.
 fn with_clipboard<T>(work: impl FnOnce() -> T) -> Option<T> {
-    for _ in 0..10 {
+    for _ in 0..50 {
         // SAFETY: opened for this thread, and closed right after `work`.
         if unsafe { OpenClipboard(null_mut()) } != 0 {
             let result = work();

@@ -285,9 +285,9 @@ pub fn clipboard_revision() -> isize {
     NSPasteboard::generalPasteboard().changeCount()
 }
 
-/// Everything on the clipboard. macOS never refuses to read it.
+/// Everything on the clipboard, or None when macOS could not read it.
 pub fn snapshot() -> Option<Snapshot> {
-    let Some(items) = NSPasteboard::generalPasteboard().pasteboardItems() else { return Some(Vec::new()) };
+    let items = NSPasteboard::generalPasteboard().pasteboardItems()?;
     Some(items.iter().map(|item| item.types().iter().filter_map(|flavor| item.dataForType(&flavor).map(|data| (flavor, data))).collect()).collect())
 }
 
