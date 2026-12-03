@@ -57,6 +57,9 @@ unsafe extern "C" {
 const KEY_DOWN: u32 = 10;
 const KEY_UP: u32 = 11;
 const FLAGS_CHANGED: u32 = 12;
+const LEFT_MOUSE_DOWN: u32 = 1;
+const RIGHT_MOUSE_DOWN: u32 = 3;
+const OTHER_MOUSE_DOWN: u32 = 25;
 const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const TAP_DISABLED_BY_USER: u32 = 0xFFFF_FFFF;
 const FIELD_AUTOREPEAT: u32 = 8;
@@ -159,9 +162,10 @@ pub fn listen() -> bool {
     if !ports.is_empty() {
         return true;
     }
-    // Modifier keys are only observed, so Option and Command keep their normal behavior.
-    // Ordinary keys need a tap that can keep the dictation key from typing.
-    for (events, options) in [((1u64 << KEY_DOWN) | (1 << KEY_UP), 0), (1 << FLAGS_CHANGED, 1)] {
+    // Modifier keys are only observed, so Option and Command keep their normal behavior, and
+    // so are mouse clicks. Ordinary keys need a tap that can keep the dictation key from typing.
+    let observed = (1 << FLAGS_CHANGED) | (1 << LEFT_MOUSE_DOWN) | (1 << RIGHT_MOUSE_DOWN) | (1 << OTHER_MOUSE_DOWN);
+    for (events, options) in [((1u64 << KEY_DOWN) | (1 << KEY_UP), 0), (observed, 1)] {
         // SAFETY: the callback is a plain function and uses no context pointer. The port and
         // source are kept until `unlisten` releases them.
         unsafe {
@@ -200,6 +204,10 @@ unsafe extern "C" fn on_event(_: Ref, kind: u32, event: Ref, _: *mut c_void) -> 
             // SAFETY: the port is alive while it is in `PORTS`.
             unsafe { CGEventTapEnable(*port as Ref, true) };
         }
+        return event;
+    }
+    if matches!(kind, LEFT_MOUSE_DOWN | RIGHT_MOUSE_DOWN | OTHER_MOUSE_DOWN) {
+        keys::clicked();
         return event;
     }
     // SAFETY: macOS passes a valid event for the duration of the callback.
@@ -352,8 +360,9 @@ pub fn send_paste(target: i32) -> bool {
 }
 
 /// Types into the app `target`: `erase` presses of Delete, then `text`. The keys carry no
-/// modifiers of their own, so they type the same while the dictation key is held.
-pub fn type_text(target: i32, erase: usize, text: &str) {
+/// modifiers of their own, so they type the same while the dictation key is held. True when
+/// the keys were sent.
+pub fn type_text(target: i32, erase: usize, text: &str) -> bool {
     // SAFETY: the source and events are created, posted, and released here, and each string
     // is passed with its length.
     unsafe {
@@ -382,6 +391,7 @@ pub fn type_text(target: i32, erase: usize, text: &str) {
             CFRelease(source);
         }
     }
+    true
 }
 
 // Sounds

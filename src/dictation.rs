@@ -412,8 +412,8 @@ impl Dictation {
         let Some(microphone) = wanted.or(devices.first()).cloned() else {
             return self.set_notice("No microphone is available. Connect a microphone and try again.");
         };
-        // Live input needs an app to type into and nothing ahead of it waiting to be pasted.
-        let live = self.prefs.live && self.waiting.is_empty() && target.is_some_and(|target| target != std::process::id() as i32);
+        // Live input needs an app to type into.
+        let live = self.prefs.live && target.is_some_and(|target| target != std::process::id() as i32);
         let (audio, transcript) = engine::transcribe(engine.clone(), self.prefs.languages.clone(), live);
         let audio = Arc::new(Mutex::new(Some(audio)));
         let (sink, level) = (audio.clone(), self.indicator.level().clone());
@@ -650,6 +650,12 @@ fn paste_loop(jobs: Receiver<Output>, events: Sender<Event>) {
                 let _ = clipboard.paste(&entry.text, target, &AtomicBool::new(false));
             }
             Output::Job { transcript, target, replacements, model, cancelled, live } => {
+                // A live dictation holds this thread for as long as it records, so the
+                // clipboard of the paste before it is put back first.
+                if let Some(due) = clipboard.restore_at().filter(|_| live) {
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    clipboard.restore();
+                }
                 let (notice, history) = paste(&mut clipboard, &events, transcript, target.filter(|_| live), target, &replacements, &model, &cancelled);
                 let _ = events.send(Event::Finished { notice, history });
             }
@@ -659,23 +665,24 @@ fn paste_loop(jobs: Receiver<Output>, events: Sender<Event>) {
 
 /// The text typed into an app while the person speaks.
 struct Typed {
-    /// The app typed into. None when the words are not typed, or the app went to the back.
+    /// The app typed into. None when the words are not typed, or once Blah lets go of them:
+    /// the app went to the back, or the person clicked or typed, so the caret may have moved.
     target: Option<i32>,
     text: String,
+    /// `keys::OTHER_INPUT` when the typing began.
+    input: usize,
 }
 
 impl Typed {
     /// Makes the typed text `text`: erases back to where the two differ and types the rest.
     fn set(&mut self, text: &str) {
         let Some(target) = self.target else { return };
-        // Keys sent to an app that is no longer in front would land somewhere else.
-        if platform::frontmost_app() != Some(target) || !platform::can_paste() {
+        // Erasing and typing are only right where the text was typed and the caret still is.
+        let moved = keys::OTHER_INPUT.load(Ordering::Relaxed) != self.input || platform::frontmost_app() != Some(target) || !platform::can_paste();
+        let (erase, rest) = change(&self.text, text);
+        if moved || ((erase > 0 || !rest.is_empty()) && !platform::type_text(target, erase, rest)) {
             self.target = None;
             return;
-        }
-        let (erase, rest) = change(&self.text, text);
-        if erase > 0 || !rest.is_empty() {
-            platform::type_text(target, erase, rest);
         }
         self.text = text.to_owned();
     }
@@ -691,7 +698,7 @@ fn change<'a>(typed: &str, text: &'a str) -> (usize, &'a str) {
 /// the words are typed into that app as they arrive.
 fn paste(clipboard: &mut Clipboard, events: &Sender<Event>, heard: Receiver<Transcript>, live: Option<i32>, target: Option<i32>, replacements: &[Replacement], model: &str, cancelled: &AtomicBool) -> (Option<String>, Option<Vec<Entry>>) {
     let stopped = || cancelled.load(Ordering::Relaxed);
-    let mut typed = Typed { target: live, text: String::new() };
+    let mut typed = Typed { target: live, text: String::new(), input: keys::OTHER_INPUT.load(Ordering::Relaxed) };
     let transcript = loop {
         match heard.recv() {
             Ok(transcript) if !transcript.partial => break transcript,
@@ -725,11 +732,16 @@ fn paste(clipboard: &mut Clipboard, events: &Sender<Event>, heard: Receiver<Tran
         Ok(entries) => (Some(entries), None),
         Err(error) => (None, Some(error)),
     };
+    // Escape may have come while the history was written.
+    if stopped() {
+        typed.set("");
+        return (notice, history);
+    }
     typed.set(&text);
     match (live, typed.target) {
         // Typed to the end.
         (Some(_), Some(_)) => {}
-        // The app went to the back part way, so the whole text waits on the clipboard.
+        // Blah let go of the typed words part way, so the whole text waits on the clipboard.
         (Some(_), None) => drop(platform::copy(&text)),
         (None, _) => drop(clipboard.paste(&text, target, cancelled)),
     }

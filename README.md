@@ -19,7 +19,7 @@ Neither build is signed by Apple or Microsoft. On a Mac, open Blah once, then ch
 
 - Hold your dictation key to record. Release to transcribe and paste.
 - Double-tap to record hands-free. Tap again to finish. Escape cancels.
-- Turn on Live input in General to have the words typed into your app as you speak. Blah corrects them in place as it hears more, and Escape takes them back. If that app goes to the back while you speak, the whole transcript waits on the clipboard instead.
+- Turn on Live input in General to have the words typed into your app as you speak. Blah corrects them in place as it hears more, and Escape takes them back. If you click, press another key, or switch apps while you speak, Blah leaves the words where they are and puts the whole transcript on the clipboard.
 - Click the menu bar icon to paste the last transcription, open Settings, or quit.
 - Choose how Blah shows it is listening in General. Bars is a small dark pill whose bars jump with your voice, breathe while Blah works, and turn red-orange for a problem. Notch grows the MacBook notch downward, in black, with one word for the current state and colors for it: violet while listening, blue while transcribing, green when pasting, and red-orange for a problem.
 - In General, click your dictation key and press a replacement. Letters, numbers, and standalone modifiers work too.

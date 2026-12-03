@@ -27,7 +27,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+    WM_XBUTTONDOWN,
 };
 
 pub const ESCAPE: u16 = VK_ESCAPE;
@@ -94,13 +95,15 @@ pub fn listen() -> bool {
     }
     let (ready, installed) = channel();
     std::thread::spawn(move || {
-        // SAFETY: the hook is a plain function, removed here before its thread ends.
+        // SAFETY: the hooks are plain functions, removed here before their thread ends.
         unsafe {
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), GetModuleHandleW(null()), 0);
             if hook.is_null() {
                 let _ = ready.send(false);
                 return;
             }
+            // Clicks are only counted, so dictation works without this hook too.
+            let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), GetModuleHandleW(null()), 0);
             let mut message: MSG = zeroed();
             // Makes the thread's message queue, so `unlisten` can post to it from now on.
             PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
@@ -109,6 +112,9 @@ pub fn listen() -> bool {
             // Ends on the WM_QUIT that `unlisten` posts.
             while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {}
             UnhookWindowsHookEx(hook);
+            if !mouse.is_null() {
+                UnhookWindowsHookEx(mouse);
+            }
         }
     });
     installed.recv().unwrap_or(false)
@@ -141,6 +147,14 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 return 1;
             }
         }
+    }
+    // SAFETY: passes on exactly what Windows gave this hook.
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && matches!(wparam as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+        keys::clicked();
     }
     // SAFETY: passes on exactly what Windows gave this hook.
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
@@ -300,12 +314,13 @@ pub fn send_paste(_: i32) -> bool {
     send(&[key(VK_CONTROL, 0, 0), key(VK_V, 0, 0), key(VK_V, 0, KEYEVENTF_KEYUP), key(VK_CONTROL, 0, KEYEVENTF_KEYUP)])
 }
 
-/// Types into the window in front: `erase` presses of Backspace, then `text`.
-pub fn type_text(_: i32, erase: usize, text: &str) {
+/// Types into the window in front: `erase` presses of Backspace, then `text`. False when
+/// Windows refuses, as it does for a window that runs as administrator while Blah does not.
+pub fn type_text(_: i32, erase: usize, text: &str) -> bool {
     let erasing = (0..erase).flat_map(|_| [key(VK_BACK, 0, 0), key(VK_BACK, 0, KEYEVENTF_KEYUP)]);
     // Text goes as its UTF-16 units, which need no key of the person's keyboard layout.
     let typing = text.encode_utf16().flat_map(|unit| [key(0, unit, KEYEVENTF_UNICODE), key(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]);
-    send(&erasing.chain(typing).collect::<Vec<INPUT>>());
+    send(&erasing.chain(typing).collect::<Vec<INPUT>>())
 }
 
 /// One key going down or up: a key by its code, or a unit of text.
