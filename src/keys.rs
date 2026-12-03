@@ -28,6 +28,11 @@ pub enum Key {
 /// Set while Escape has something to cancel. Otherwise Escape reaches the app in front.
 pub static ESCAPE_CANCELS: AtomicBool = AtomicBool::new(false);
 
+/// Set while live input is on. Blah then types while the dictation key is held, so a modifier
+/// used as that key must not count as held. Windows keeps the key from other apps for that;
+/// on a Mac the typed keys say for themselves that no modifier is held.
+pub static TYPES_WHILE_HELD: AtomicBool = AtomicBool::new(false);
+
 /// One key going down or up, as a platform read it.
 pub struct Stroke {
     /// The platform's code for the key.

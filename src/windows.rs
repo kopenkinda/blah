@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock,
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyNameTextW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    GetAsyncKeyState, GetKeyNameTextW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
     VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -135,7 +135,9 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
             let stroke = Stroke { code: key, down, repeat: down && is_down(key), modified: MODIFIERS.iter().any(|&other| other != key && is_down(other)), at: STARTED.elapsed().as_secs_f64() };
             let passes = keys::stroke(stroke, || label(event));
             // Modifier keys are only observed, so Ctrl and Shift keep working in shortcuts.
-            if !passes && !MODIFIERS.contains(&key) {
+            // With live input the dictation key is kept from Windows even then: text typed
+            // while Ctrl counts as held would be shortcuts, and Backspace would erase words.
+            if !passes && (!MODIFIERS.contains(&key) || keys::TYPES_WHILE_HELD.load(Ordering::Relaxed)) {
                 return 1;
             }
         }
@@ -295,8 +297,24 @@ pub fn can_paste() -> bool {
 /// Sends Ctrl-V to the window in front. False when Windows refuses, as it does for a window
 /// that runs as administrator while Blah does not.
 pub fn send_paste(_: i32) -> bool {
-    let key = |key: u16, flags: u32| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
-    let keys = [key(VK_CONTROL, 0), key(VK_V, 0), key(VK_V, KEYEVENTF_KEYUP), key(VK_CONTROL, KEYEVENTF_KEYUP)];
+    send(&[key(VK_CONTROL, 0, 0), key(VK_V, 0, 0), key(VK_V, 0, KEYEVENTF_KEYUP), key(VK_CONTROL, 0, KEYEVENTF_KEYUP)])
+}
+
+/// Types into the window in front: `erase` presses of Backspace, then `text`.
+pub fn type_text(_: i32, erase: usize, text: &str) {
+    let erasing = (0..erase).flat_map(|_| [key(VK_BACK, 0, 0), key(VK_BACK, 0, KEYEVENTF_KEYUP)]);
+    // Text goes as its UTF-16 units, which need no key of the person's keyboard layout.
+    let typing = text.encode_utf16().flat_map(|unit| [key(0, unit, KEYEVENTF_UNICODE), key(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]);
+    send(&erasing.chain(typing).collect::<Vec<INPUT>>());
+}
+
+/// One key going down or up: a key by its code, or a unit of text.
+fn key(code: u16, unit: u16, flags: u32) -> INPUT {
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: code, wScan: unit, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+}
+
+/// Sends keys to the window in front. False when Windows did not take them all.
+fn send(keys: &[INPUT]) -> bool {
     // SAFETY: the count and size passed describe `keys`.
     unsafe { SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) == keys.len() as u32 }
 }

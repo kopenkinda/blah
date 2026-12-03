@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn CGEventSetFlags(event: Ref, flags: u64);
     fn CGEventGetTimestamp(event: Ref) -> u64;
     fn CGEventKeyboardGetUnicodeString(event: Ref, capacity: c_ulong, length: *mut c_ulong, string: *mut u16);
+    fn CGEventKeyboardSetUnicodeString(event: Ref, length: c_ulong, string: *const u16);
     fn CGEventSourceCreate(state: i32) -> Ref;
     fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventCreateKeyboardEvent(source: Ref, key: u16, down: bool) -> Ref;
@@ -70,6 +71,7 @@ const FUNCTION: u64 = 0x80_0000;
 const COMBINED_SESSION_STATE: i32 = 0;
 const PRIVATE_STATE: i32 = -1;
 const V: u16 = 9;
+const DELETE: u16 = 51;
 const CAPS_LOCK_KEY: u16 = 57;
 
 pub const ESCAPE: u16 = 53;
@@ -347,6 +349,39 @@ pub fn send_paste(target: i32) -> bool {
         }
     }
     true
+}
+
+/// Types into the app `target`: `erase` presses of Delete, then `text`. The keys carry no
+/// modifiers of their own, so they type the same while the dictation key is held.
+pub fn type_text(target: i32, erase: usize, text: &str) {
+    // SAFETY: the source and events are created, posted, and released here, and each string
+    // is passed with its length.
+    unsafe {
+        let source = CGEventSourceCreate(PRIVATE_STATE);
+        let press = |key: u16, text: &[u16]| {
+            for down in [true, false] {
+                let event = CGEventCreateKeyboardEvent(source, key, down);
+                if !event.is_null() {
+                    CGEventSetFlags(event, 0);
+                    if !text.is_empty() {
+                        CGEventKeyboardSetUnicodeString(event, text.len() as c_ulong, text.as_ptr());
+                    }
+                    CGEventPostToPid(target, event);
+                    CFRelease(event);
+                }
+            }
+        };
+        for _ in 0..erase {
+            press(DELETE, &[]);
+        }
+        // An event carries up to twenty units of text.
+        for chunk in text.encode_utf16().collect::<Vec<u16>>().chunks(20) {
+            press(0, chunk);
+        }
+        if !source.is_null() {
+            CFRelease(source);
+        }
+    }
 }
 
 // Sounds
