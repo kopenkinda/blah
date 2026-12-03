@@ -35,6 +35,7 @@ pub struct Microphone {
 #[serde(rename_all = "lowercase")]
 pub enum IndicatorStyle {
     Notch,
+    Drop,
     /// Also what a style this version no longer has turns into, so the rest of the settings
     /// file still loads.
     #[serde(other)]
@@ -42,7 +43,20 @@ pub enum IndicatorStyle {
 }
 
 impl IndicatorStyle {
-    pub const ALL: [(IndicatorStyle, &str); 2] = [(IndicatorStyle::Bars, "Bars"), (IndicatorStyle::Notch, "Notch")];
+    pub const ALL: [(IndicatorStyle, &str); 3] = [(IndicatorStyle::Bars, "Bars"), (IndicatorStyle::Notch, "Notch"), (IndicatorStyle::Drop, "Drop")];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DropColor {
+    Sunset,
+    Emerald,
+    #[serde(other)]
+    Sky,
+}
+
+impl DropColor {
+    pub const ALL: [(DropColor, &str); 3] = [(DropColor::Sky, "Sky"), (DropColor::Sunset, "Sunset"), (DropColor::Emerald, "Emerald")];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +95,7 @@ pub struct Prefs {
     pub languages: Vec<String>,
     pub replacements: Vec<Replacement>,
     pub indicator: IndicatorStyle,
+    pub drop_color: DropColor,
     /// Where the bars float on the display: 0 is top left, 4 the center, 8 bottom right.
     #[serde(alias = "orb_position")]
     pub position: u8,
@@ -99,6 +114,7 @@ impl Default for Prefs {
             languages: vec!["en".into()],
             replacements: Vec::new(),
             indicator: IndicatorStyle::Bars,
+            drop_color: DropColor::Sky,
             position: 7,
             start_sound: Sound::Off,
             stop_sound: Sound::Off,

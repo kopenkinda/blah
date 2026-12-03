@@ -575,6 +575,7 @@ impl Dictation {
         };
         let look = phase.map(|phase| Look {
             style: self.prefs.indicator,
+            drop_color: self.prefs.drop_color,
             position: self.prefs.position,
             phase,
             notice: self.notice.clone().filter(|_| phase == Phase::Notice),
