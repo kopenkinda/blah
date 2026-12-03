@@ -4,7 +4,7 @@
 use super::{CHECK_CIRCLE, PLAY, RESET, caption, cell, form, line, problem, section, select};
 use crate::app::{App, Permission};
 use crate::models;
-use crate::prefs::{DictationKey, DropColor, IndicatorStyle, Sound};
+use crate::prefs::{BARS_HEIGHT_RANGE, BARS_WIDTH_RANGE, DictationKey, DropColor, IndicatorStyle, Sound};
 use crate::ui::{Page, go};
 use rune::color::srgb_decode;
 use rune::{Color, El, Shape, ShapeGradient, canvas, col, el, icon, row, text};
@@ -184,9 +184,35 @@ fn indicator(app: &App, k: &Kit) -> El {
         let footer = "Appears on the display containing your pointer. Displays without a notch show it at the top center.";
         (line(k, "Grows out of the notch, with a word for what Blah is doing.", preview), footer)
     };
-    let color = (prefs.indicator == IndicatorStyle::Drop).then(|| line(k, "Color", color_picker(k, prefs.drop_color)));
-    let rows = [line(k, "Style", style.build(k))].into_iter().chain(color).chain([detail]);
+    let mut rows = vec![line(k, "Style", style.build(k))];
+    match prefs.indicator {
+        IndicatorStyle::Bars => {
+            rows.push(size_slider(k, "bars-width", "Width", prefs.bars_width, BARS_WIDTH_RANGE, 2.0, |prefs, v| prefs.bars_width = v));
+            rows.push(size_slider(k, "bars-height", "Height", prefs.bars_height, BARS_HEIGHT_RANGE, 1.0, |prefs, v| prefs.bars_height = v));
+        }
+        IndicatorStyle::Drop => rows.push(line(k, "Color", color_picker(k, prefs.drop_color))),
+        IndicatorStyle::Notch => {}
+    }
+    rows.push(detail);
     section(k, "Recording indicator", rows, footer)
+}
+
+fn size_slider(
+    k: &Kit,
+    key: &'static str,
+    title: &'static str,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    write: fn(&mut crate::prefs::Prefs, f32),
+) -> El {
+    let label = format!("{:.0} px", value);
+    let slider = Slider::new(key, value).range(range).step(step).label(title).hide_label().value_text(label.clone()).on_change(move |app: &mut App, value, _| {
+        app.core.change(|prefs| write(prefs, value));
+        app.core.preview_indicator();
+    });
+    let readout = row().w(44.0).justify_end().child(text(label).font(k.ty.ui).color(k.c.text_muted));
+    line(k, title, row().gap(8.0).center_y().child(slider.build(k)).child(readout))
 }
 
 /// Three circular dye swatches for the Drop style.
