@@ -114,7 +114,7 @@ cargo build --release
 
 The app is the single file `target\release\blah.exe`. Put it anywhere and open it. It is not signed, so Windows may ask before opening a copy that was downloaded.
 
-A Mac cannot build the Windows app, so GitHub builds and tests it for every pull request and every push to `main`, and keeps the result as `Blah-windows-x64` on the run's page under Actions.
+A Mac cannot build the Windows app, so GitHub builds it and checks that it starts for every pull request and every push to `main`, and keeps the result as `Blah-windows-x64` on the run's page under Actions.
 
 ## License
 
