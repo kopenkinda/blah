@@ -677,8 +677,13 @@ impl Typed {
     /// Makes the typed text `text`: erases back to where the two differ and types the rest.
     fn set(&mut self, text: &str) {
         let Some(target) = self.target else { return };
+        let input = keys::OTHER_INPUT.load(Ordering::Relaxed);
+        // With nothing typed there is nothing to erase, so the words start wherever the caret is.
+        if self.text.is_empty() {
+            self.input = input;
+        }
         // Erasing and typing are only right where the text was typed and the caret still is.
-        let moved = keys::OTHER_INPUT.load(Ordering::Relaxed) != self.input || platform::frontmost_app() != Some(target) || !platform::can_paste();
+        let moved = input != self.input || platform::frontmost_app() != Some(target) || !platform::can_paste();
         let (erase, rest) = change(&self.text, text);
         if moved || ((erase > 0 || !rest.is_empty()) && !platform::type_text(target, erase, rest)) {
             self.target = None;
@@ -700,11 +705,16 @@ fn paste(clipboard: &mut Clipboard, events: &Sender<Event>, heard: Receiver<Tran
     let stopped = || cancelled.load(Ordering::Relaxed);
     let mut typed = Typed { target: live, text: String::new(), input: keys::OTHER_INPUT.load(Ordering::Relaxed) };
     let transcript = loop {
-        match heard.recv() {
+        // Looked at often, so Escape takes the words back at once instead of when the model is done.
+        match heard.recv_timeout(Duration::from_millis(50)) {
             Ok(transcript) if !transcript.partial => break transcript,
             Ok(transcript) if !stopped() => typed.set(&transcript.text),
-            Ok(_) => {}
-            Err(_) => {
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {
+                if stopped() {
+                    typed.set("");
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
                 typed.set("");
                 return (Some("Transcription failed. Try again.".into()), None);
             }
