@@ -3,6 +3,8 @@ package io.github.kopenkinda.blah
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.inputmethodservice.InputMethodService
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -41,9 +43,22 @@ class VoiceKeyboard : InputMethodService() {
     override fun onCreateInputView(): View {
         val appearance = Choice(this).appearance
         // Glass frosts the app behind the keyboard, where the system allows it. Battery Saver
-        // and some phones turn blur off, and the glass is then tinted more to stay readable.
+        // and some phones turn blur off, and the glass deepens slightly to stay readable.
         val blurred = appearance == Appearance.Glass && getSystemService(WindowManager::class.java).isCrossWindowBlurEnabled
-        window.window?.setBackgroundBlurRadius(if (blurred) 40.dp else 0)
+        window.window?.let { win ->
+            if (appearance == Appearance.Glass) {
+                val topRadius = LiquidGlass.TRAY_RADIUS_DP * resources.displayMetrics.density
+                win.setBackgroundDrawable(if (blurred) RoundedTopWindowDrawable(topRadius) else ColorDrawable(Color.TRANSPARENT))
+                win.setBackgroundBlurRadius(if (blurred) LiquidGlass.BLUR_RADIUS_DP.dp else 0)
+                @Suppress("DEPRECATION")
+                win.navigationBarColor = Color.TRANSPARENT
+                win.isNavigationBarContrastEnforced = false
+            } else {
+                win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                win.setBackgroundBlurRadius(0)
+                win.isNavigationBarContrastEnforced = true
+            }
+        }
         keyboard = KeyboardView(this, appearance, blurred)
         keyboard.voice.apply {
             setOnTouchListener { view, event ->

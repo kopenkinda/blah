@@ -5,8 +5,11 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Canvas
+import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
+import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -133,11 +136,37 @@ class SettingsActivity : Activity() {
         }
         fun show() {
             preview.removeAllViews()
-            preview.addView(Backdrop(context), FrameLayout.LayoutParams(-1, -1))
-            preview.addView(KeyboardView(context, choice.appearance, blurred = true).apply {
-                status.text = "Tap or hold to speak"
-                voice.pretend = true
-            })
+            val glass = choice.appearance == Appearance.Glass
+            if (glass) {
+                val topPeek = 22.dp
+                // Sharp scene behind, plus a top-rounded frosted sheet matching the real window blur.
+                preview.addView(Backdrop(context, blurred = false), FrameLayout.LayoutParams(-1, -1))
+                val sheet = FrameLayout(context).apply {
+                    clipToOutline = true
+                    outlineProvider = object : ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: Outline) {
+                            val r = LiquidGlass.TRAY_RADIUS_DP * resources.displayMetrics.density
+                            outline.setRoundRect(0, 0, view.width, view.height + r.toInt(), r)
+                        }
+                    }
+                    addView(Backdrop(context, blurred = true, offsetY = -topPeek.toFloat()), FrameLayout.LayoutParams(-1, -1))
+                    addView(
+                        KeyboardView(context, choice.appearance, blurred = true).apply {
+                            status.text = "Tap or hold to speak"
+                            voice.pretend = true
+                        },
+                        FrameLayout.LayoutParams(-1, -2),
+                    )
+                }
+                preview.addView(sheet, FrameLayout.LayoutParams(-1, -2).apply { topMargin = topPeek })
+            } else {
+                preview.addView(
+                    KeyboardView(context, choice.appearance, blurred = false).apply {
+                        status.text = "Tap or hold to speak"
+                        voice.pretend = true
+                    },
+                )
+            }
         }
         addView(heading("Appearance"))
         addView(RadioGroup(context).apply {
@@ -206,21 +235,67 @@ class SettingsActivity : Activity() {
     }
 }
 
-/** Stands in for an app behind the keyboard, so the glass preview has something to frost. */
-private class Backdrop(context: Context) : View(context) {
+/** Stands in for an app behind the keyboard, so the glass preview has real color and shapes to frost. */
+private class Backdrop(context: Context, blurred: Boolean, private val offsetY: Float = 0f) : View(context) {
+    private val dark = context.resources.configuration.isNightModeActive
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val colors = listOf(android.R.color.system_accent1_400, android.R.color.system_accent3_400, android.R.color.system_accent2_300).map(context::getColor)
+    private val cardRect = RectF()
 
     init {
-        setRenderEffect(RenderEffect.createBlurEffect(40f, 40f, Shader.TileMode.CLAMP))
+        if (blurred) {
+            val radius = LiquidGlass.BLUR_RADIUS_DP * resources.displayMetrics.density
+            setRenderEffect(RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP))
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
-        val spots = listOf(0.2f to 0.3f, 0.75f to 0.25f, 0.5f to 0.85f)
-        for ((color, spot) in colors.zip(spots)) {
-            paint.color = color
-            canvas.drawCircle(width * spot.first, height * spot.second, height * 0.35f, paint)
+        val w = width.toFloat()
+        val h = height.toFloat() - offsetY
+        if (w <= 0f || h <= 0f) return
+        canvas.save()
+        canvas.translate(0f, offsetY)
+
+        // Rich wallpaper-like gradient base.
+        paint.shader = LinearGradient(
+            0f, 0f, w, h,
+            if (dark) intArrayOf(0xFF0E1B36.toInt(), 0xFF1D1838.toInt(), 0xFF0B222C.toInt())
+            else intArrayOf(0xFFDCEBFF.toInt(), 0xFFEEDDFF.toInt(), 0xFFD9F5F0.toInt()),
+            floatArrayOf(0f, 0.52f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        canvas.drawRect(0f, 0f, w, h, paint)
+
+        // Luminous ambient color pools so optical glass edges have depth and contrast.
+        val orbs = if (dark) {
+            listOf(
+                Triple(0.18f to 0.28f, 0.55f, 0xCC2C74F6.toInt()),
+                Triple(0.82f to 0.24f, 0.50f, 0xCC9846E8.toInt()),
+                Triple(0.54f to 0.86f, 0.52f, 0xCC1BB8A6.toInt()),
+            )
+        } else {
+            listOf(
+                Triple(0.18f to 0.28f, 0.55f, 0xCC5EA3FF.toInt()),
+                Triple(0.82f to 0.24f, 0.50f, 0xCCB67BFF.toInt()),
+                Triple(0.54f to 0.86f, 0.52f, 0xCC4ADBC8.toInt()),
+            )
         }
+        for ((pos, size, color) in orbs) {
+            val cx = w * pos.first
+            val cy = h * pos.second
+            val rad = h * size
+            paint.shader = RadialGradient(cx, cy, rad, color, color and 0x00FFFFFF, Shader.TileMode.CLAMP)
+            canvas.drawCircle(cx, cy, rad, paint)
+        }
+
+        // Subtle mock message cards behind the glass to demonstrate real frosted diffusion.
+        paint.shader = null
+        paint.color = if (dark) 0x38FFFFFF else 0x80FFFFFF.toInt()
+        cardRect.set(w * 0.08f, h * 0.14f, w * 0.62f, h * 0.34f)
+        canvas.drawRoundRect(cardRect, 18.dp.toFloat(), 18.dp.toFloat(), paint)
+        paint.color = if (dark) 0x44408CFF else 0x885A98FF.toInt()
+        cardRect.set(w * 0.36f, h * 0.44f, w * 0.92f, h * 0.68f)
+        canvas.drawRoundRect(cardRect, 18.dp.toFloat(), 18.dp.toFloat(), paint)
+        canvas.restore()
     }
 }
 

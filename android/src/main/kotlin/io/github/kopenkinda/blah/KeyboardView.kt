@@ -43,19 +43,32 @@ class KeyboardView(context: Context, val appearance: Appearance, blurred: Boolea
 
     init {
         orientation = VERTICAL
+        clipChildren = false
+        clipToPadding = false
         background = skin.keyboard()
-        setPadding(6.dp, 10.dp, 6.dp, 6.dp)
+        val topPad = if (skin.glass) 14.dp else 10.dp
+        val sidePad = if (skin.glass) 8.dp else 6.dp
+        val baseBottom = if (skin.glass) 8.dp else 6.dp
+        setPadding(sidePad, topPad, sidePad, baseBottom)
         // The keyboard reaches under the navigation bar, where Android draws its own buttons. With
         // gesture navigation the bar is only the swipe area, but the hide and switch buttons stand
         // taller, in the tappable area, so the keys clear whichever is higher.
         setOnApplyWindowInsetsListener { view, insets ->
             val bottom = maxOf(insets.getInsets(WindowInsets.Type.navigationBars()).bottom, insets.getInsets(WindowInsets.Type.tappableElement()).bottom)
-            view.setPadding(6.dp, 10.dp, 6.dp, 6.dp + bottom)
+            view.setPadding(sidePad, topPad, sidePad, baseBottom + bottom)
             insets
         }
-        addView(status, LayoutParams(-1, 36.dp))
-        addView(voice, LayoutParams(-1, 140.dp))
-        addView(LinearLayout(context).apply { listOf(switcher, space, delete, enter).forEach(::addView) }, LayoutParams(-1, 52.dp))
+        addView(status, LayoutParams(-1, 32.dp))
+        addView(voice, LayoutParams(-1, 136.dp))
+        val rowHeight = if (skin.glass) 58.dp else 52.dp
+        addView(
+            LinearLayout(context).apply {
+                clipChildren = false
+                clipToPadding = false
+                listOf(switcher, space, delete, enter).forEach(::addView)
+            },
+            LayoutParams(-1, rowHeight),
+        )
     }
 
     // Android only sends insets when they change, so a keyboard rebuilt for a new appearance or
@@ -65,13 +78,31 @@ class KeyboardView(context: Context, val appearance: Appearance, blurred: Boolea
         requestApplyInsets()
     }
 
-    private fun key(icon: Int, description: String, weight: Float, kind: Key) = ImageView(context).apply {
-        if (icon != 0) setImageResource(icon)
-        imageTintList = ColorStateList.valueOf(if (kind == Key.Action) skin.actionIcon else skin.icon)
-        scaleType = ImageView.ScaleType.CENTER
-        contentDescription = description
-        background = skin.key(kind)
-        layoutParams = LayoutParams(0, -1, weight).apply { setMargins(3.dp, 3.dp, 3.dp, 3.dp) }
+    private fun key(icon: Int, description: String, weight: Float, kind: Key): ImageView {
+        val view = if (skin.glass) {
+            object : ImageView(context) {
+                override fun setPressed(pressed: Boolean) {
+                    super.setPressed(pressed)
+                    animate().scaleX(if (pressed) 0.955f else 1f).scaleY(if (pressed) 0.955f else 1f).setDuration(if (pressed) 85 else 180)
+                }
+            }
+        } else {
+            ImageView(context)
+        }
+        return view.apply {
+            if (icon != 0) setImageResource(icon)
+            imageTintList = ColorStateList.valueOf(if (kind == Key.Action) skin.actionIcon else skin.icon)
+            scaleType = ImageView.ScaleType.CENTER
+            contentDescription = description
+            background = skin.key(kind)
+            if (skin.glass) {
+                // Shift icon slightly upward so it centers inside the glass capsule above its shadow.
+                setPadding(0, 0, 0, 4.dp)
+                layoutParams = LayoutParams(0, -1, weight).apply { setMargins(1.dp, 0, 1.dp, 0) }
+            } else {
+                layoutParams = LayoutParams(0, -1, weight).apply { setMargins(3.dp, 3.dp, 3.dp, 3.dp) }
+            }
+        }
     }
 }
 
@@ -88,7 +119,7 @@ class VoiceButton(context: Context, private val skin: Skin) : View(context) {
             opening?.cancel()
             opening = ValueAnimator.ofFloat(open, if (value) 1f else 0f).apply {
                 duration = if (value) 460 else 320
-                interpolator = if (value) OvershootInterpolator(1.2f) else DecelerateInterpolator()
+                interpolator = if (value) OvershootInterpolator(1.15f) else DecelerateInterpolator()
                 addUpdateListener {
                     open = it.animatedValue as Float
                     invalidate()
@@ -113,9 +144,11 @@ class VoiceButton(context: Context, private val skin: Skin) : View(context) {
         }
 
     private var opening: ValueAnimator? = null
+    private var pressing: ValueAnimator? = null
 
     /** 0 while a round button, 1 while a pill. */
     private var open = 0f
+    private var pressAmount = 0f
     private var age = 0f
     private var last = 0L
     private var voice = 0f
@@ -124,14 +157,14 @@ class VoiceButton(context: Context, private val skin: Skin) : View(context) {
     /** Voice energy moving outward, from the center bar (0) to the ends. */
     private val wave = FloatArray(24)
     private val shape = RectF()
-    private val glass = if (skin.glass) Glass(skin.dark, Float.MAX_VALUE) else null
+    private val glassPill = if (skin.glass) GlassPillRenderer(skin.dark, skin.blurred) else null
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = skin.mic }
     private val bar = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
-    private val barColor = if (skin.glass) (if (skin.dark) 0xFFFFFFFF.toInt() else 0xFF141A26.toInt()) else skin.onMic
+    private val barColor = skin.onMic
     private val icon = context.getDrawable(R.drawable.mic)!!.mutate().apply { setTint(skin.onMic) }
-    private val round = 80.dp.toFloat()
-    private val pillHeight = 64.dp.toFloat()
-    private val pillWidth get() = min(248.dp.toFloat(), width - 24.dp.toFloat())
+    private val round = if (skin.glass) 74.dp.toFloat() else 80.dp.toFloat()
+    private val pillHeight = if (skin.glass) 54.dp.toFloat() else 64.dp.toFloat()
+    private val pillWidth get() = min(if (skin.glass) 240.dp.toFloat() else 248.dp.toFloat(), width - 28.dp.toFloat())
 
     init {
         contentDescription = "Dictate"
@@ -139,13 +172,25 @@ class VoiceButton(context: Context, private val skin: Skin) : View(context) {
 
     /** Whether a touch at x, y lands on the button, with a little room around it. */
     fun hit(x: Float, y: Float): Boolean {
-        val room = 8.dp
+        val room = 10.dp
         return x in shape.left - room..shape.right + room && y in shape.top - room..shape.bottom + room
     }
 
     override fun setPressed(pressed: Boolean) {
         super.setPressed(pressed)
-        animate().scaleX(if (pressed) 0.95f else 1f).scaleY(if (pressed) 0.95f else 1f).setDuration(120)
+        animate().scaleX(if (pressed) 0.95f else 1f).scaleY(if (pressed) 0.95f else 1f).setDuration(if (pressed) 90 else 180)
+        if (glassPill != null) {
+            pressing?.cancel()
+            pressing = ValueAnimator.ofFloat(pressAmount, if (pressed) 1f else 0f).apply {
+                duration = if (pressed) 90 else 220
+                interpolator = DecelerateInterpolator()
+                addUpdateListener {
+                    pressAmount = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -153,15 +198,33 @@ class VoiceButton(context: Context, private val skin: Skin) : View(context) {
         advance(if (last == 0L) 0f else ((now - last) / 1000f).coerceAtMost(0.1f))
         last = now
 
-        val w = round + (pillWidth - round) * open
-        val h = round + (pillHeight - round) * open
-        shape.set(width / 2f - w / 2, height / 2f - h / 2, width / 2f + w / 2, height / 2f + h / 2)
-        if (glass != null) {
-            glass.glow = (voice * 3f + processing * 0.48f).coerceIn(0f, 1f) * open.coerceIn(0f, 1f)
-            glass.setBounds(shape.left.roundToInt(), shape.top.roundToInt(), shape.right.roundToInt(), shape.bottom.roundToInt())
-            glass.draw(canvas)
+        val clampedOpen = open.coerceIn(0f, 1.15f)
+        val w = (round + (pillWidth - round) * clampedOpen).coerceAtLeast(round * 0.85f)
+        val h = (round + (pillHeight - round) * clampedOpen).coerceAtLeast(pillHeight * 0.85f)
+        shape.set(width / 2f - w / 2f, height / 2f - h / 2f, width / 2f + w / 2f, height / 2f + h / 2f)
+
+        val barsShown = ((open - 0.32f) / 0.68f).coerceIn(0f, 1f)
+        val renderer = glassPill
+        if (renderer != null) {
+            val count = barCountForGlass()
+            if (barsShown > 0.005f) fillBarAmplitudes(renderer.bars, count)
+            val voiceEnergy = if (listening && !working) (voice * 3.8f).coerceIn(0f, 1f).pow(0.62f) else 0f
+            renderer.draw(
+                canvas = canvas,
+                viewWidth = width.toFloat(),
+                viewHeight = height.toFloat(),
+                pillWidthPx = w,
+                pillHeightPx = h,
+                time = age,
+                voice = voiceEnergy,
+                processing = processing,
+                press = pressAmount,
+                barsAlpha = barsShown,
+                barCount = count,
+            )
         } else {
-            canvas.drawRoundRect(shape, h / 2, h / 2, fill)
+            canvas.drawRoundRect(shape, h / 2f, h / 2f, fill)
+            if (barsShown > 0f) drawBarsCanvas(canvas, barsShown)
         }
 
         val iconShown = (1f - open * 2.5f).coerceIn(0f, 1f)
@@ -172,10 +235,8 @@ class VoiceButton(context: Context, private val skin: Skin) : View(context) {
             icon.alpha = (iconShown * 255).toInt()
             icon.draw(canvas)
         }
-        val barsShown = ((open - 0.35f) / 0.65f).coerceIn(0f, 1f)
-        if (barsShown > 0f) drawBars(canvas, barsShown)
 
-        if (pretend || listening || open > 0f) postInvalidateOnAnimation() else last = 0L
+        if (pretend || listening || open > 0f || pressAmount > 0.005f) postInvalidateOnAnimation() else last = 0L
     }
 
     private fun advance(step: Float) {
@@ -195,19 +256,47 @@ class VoiceButton(context: Context, private val skin: Skin) : View(context) {
         for (slot in 1 until wave.size) wave[slot] += (wave[slot - 1] - wave[slot]) * follow
     }
 
-    private fun drawBars(canvas: Canvas, shown: Float) {
-        val half = shape.height() / 2
-        val width = 3.dp.toFloat()
+    private fun barCountForGlass(): Int {
+        val density = resources.displayMetrics.density
+        val fullW = pillWidth / density
+        val halfH = (pillHeight / density) * 0.5f
+        val inset = (halfH * 0.86f).coerceIn(14f, 23f)
+        val barW = 2.40f
+        val span = (fullW - 2f * inset - barW).coerceAtLeast(1f)
+        // Match desktop's airy ~1:2.5 bar-to-pitch rhythm, capped at MAX_BARS (31) for the AGSL uniform array.
+        var count = ((span / 6.2f).roundToInt() + 1).coerceIn(9, LiquidGlass.MAX_BARS)
+        if (count % 2 == 0) count = (count - 1).coerceAtLeast(9)
+        return count
+    }
+
+    private fun fillBarAmplitudes(out: FloatArray, count: Int) {
+        val center = (count - 1) / 2f
+        val reach = min((wave.size - 1) / center.coerceAtLeast(1f), 1.15f)
+        for (index in 0 until count) {
+            val i = index.toFloat()
+            val across = (i - center) / center.coerceAtLeast(1f)
+            val bell = 0.24f + 0.76f * exp(-(across / 0.56f).pow(2))
+            val trail = wave[min((abs(i - center) * reach).toInt(), wave.size - 1)]
+            val harmonic = 0.5f + 0.5f * sin(age * (7.2f + sin(i * 1.63f) * 2.4f) + i * 2.1f) * cos(age * (4.1f + cos(i * 0.91f) * 1.6f) + i * 1.2f)
+            val spoken = trail * bell * (0.38f + 0.62f * harmonic) * (1f - processing)
+            val glide = processing * 0.42f * bell * (0.5f + 0.5f * sin(age * 4.4f - across * 4.2f)).pow(1.4f)
+            val idle = if (listening) 0.045f * bell * (0.5f + 0.5f * sin(age * 2.2f + i * 0.45f)) * (1f - processing) else 0f
+            out[index] = (spoken + glide + idle).coerceIn(0f, 1f)
+        }
+        for (index in count until out.size) out[index] = 0f
+    }
+
+    private fun drawBarsCanvas(canvas: Canvas, shown: Float) {
+        val half = shape.height() / 2f
+        val barWidth = 3.dp.toFloat()
         val inset = (half * 0.9f).coerceIn(16.dp.toFloat(), 26.dp.toFloat())
-        // An odd number of bars, about 7 dp apart, fixed by the pill's full width so it does not
-        // change while the pill opens.
-        var count = (((pillWidth - 2 * inset - width) / 7.dp).roundToInt() + 1).coerceIn(9, 45)
+        var count = (((pillWidth - 2 * inset - barWidth) / 7.dp).roundToInt() + 1).coerceIn(9, 45)
         if (count % 2 == 0) count += 1
-        val pitch = (shape.width() - 2 * inset - width) / (count - 1)
-        val tallest = max(half - (half * 0.34f).coerceIn(6.dp.toFloat(), 11.dp.toFloat()), width)
+        val pitch = (shape.width() - 2 * inset - barWidth) / (count - 1)
+        val tallest = max(half - (half * 0.34f).coerceIn(6.dp.toFloat(), 11.dp.toFloat()), barWidth)
         val center = (count - 1) / 2f
         val reach = min((wave.size - 1) / center, 1.15f)
-        bar.strokeWidth = width
+        bar.strokeWidth = barWidth
         for (index in 0 until count) {
             val i = index.toFloat()
             val across = (i - center) / center
@@ -218,8 +307,8 @@ class VoiceButton(context: Context, private val skin: Skin) : View(context) {
             val glide = processing * 0.42f * bell * (0.5f + 0.5f * sin(age * 4.4f - across * 4.2f)).pow(1.4f)
             val idle = if (listening) 0.045f * bell * (0.5f + 0.5f * sin(age * 2.2f + i * 0.45f)) * (1f - processing) else 0f
             val amp = (spoken + glide + idle).coerceIn(0f, 1f)
-            val reachY = (tallest - width / 2) * amp
-            val x = shape.left + inset + width / 2 + i * pitch
+            val reachY = (tallest - barWidth / 2f) * amp
+            val x = shape.left + inset + barWidth / 2f + i * pitch
             bar.color = barColor
             bar.alpha = (shown * (0.48f + 0.48f * amp.pow(0.52f)) * 255).toInt()
             canvas.drawLine(x, shape.centerY() - reachY, x, shape.centerY() + reachY, bar)
