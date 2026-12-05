@@ -3,9 +3,6 @@ package io.github.kopenkinda.blah
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
-import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.RippleDrawable
 import android.inputmethodservice.InputMethodService
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -13,18 +10,13 @@ import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
-import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.FrameLayout
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.TextView
 import kotlin.concurrent.thread
 import kotlin.math.sqrt
 
@@ -34,8 +26,7 @@ import kotlin.math.sqrt
  */
 class VoiceKeyboard : InputMethodService() {
     private val main = Handler(Looper.getMainLooper())
-    private lateinit var status: TextView
-    private lateinit var mic: ImageView
+    private lateinit var keyboard: KeyboardView
     private var listening: Listening? = null
     private var pressedAt = 0L
 
@@ -48,24 +39,17 @@ class VoiceKeyboard : InputMethodService() {
     }
 
     override fun onCreateInputView(): View {
-        status = TextView(this).apply {
-            gravity = Gravity.CENTER
-            setTextColor(getColor(R.color.status))
-            textSize = 14f
-        }
-        mic = ImageView(this).apply {
-            setImageResource(R.drawable.mic)
-            imageTintList = ColorStateList.valueOf(getColor(R.color.on_mic))
-            background = RippleDrawable(ColorStateList.valueOf(getColor(R.color.on_mic) and 0x33FFFFFF), GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(getColor(R.color.mic))
-            }, null)
-            scaleType = ImageView.ScaleType.CENTER
-            setPadding(26.dp, 26.dp, 26.dp, 26.dp)
-            contentDescription = "Dictate"
+        val appearance = Choice(this).appearance
+        // Glass frosts the app behind the keyboard, where the system allows it. Battery Saver
+        // and some phones turn blur off, and the glass is then tinted more to stay readable.
+        val blurred = appearance == Appearance.Glass && getSystemService(WindowManager::class.java).isCrossWindowBlurEnabled
+        window.window?.setBackgroundBlurRadius(if (blurred) 40.dp else 0)
+        keyboard = KeyboardView(this, appearance, blurred)
+        keyboard.voice.apply {
             setOnTouchListener { view, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        if (!hit(event.x, event.y)) return@setOnTouchListener false
                         view.isPressed = true
                         pressMic()
                     }
@@ -88,59 +72,29 @@ class VoiceKeyboard : InputMethodService() {
                 main.postDelayed(this, 50)
             }
         }
-        val keys = LinearLayout(this).apply {
-            addView(key(R.drawable.keyboard, "Switch keyboard", 1f).apply {
-                setOnClickListener { if (!switchToPreviousInputMethod()) showPicker() }
-                setOnLongClickListener { showPicker(); true }
-            })
-            addView(key(0, "Space", 3f).apply { setOnClickListener { currentInputConnection?.commitText(" ", 1) } })
-            addView(key(R.drawable.backspace, "Delete", 1f).apply {
-                setOnTouchListener { view, event ->
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            view.isPressed = true
-                            sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
-                            main.postDelayed(deleting, 400)
-                        }
-                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                            view.isPressed = false
-                            main.removeCallbacks(deleting)
-                        }
-                    }
-                    true
+        keyboard.switcher.setOnClickListener { if (!switchToPreviousInputMethod()) showPicker() }
+        keyboard.switcher.setOnLongClickListener {
+            showPicker()
+            true
+        }
+        keyboard.space.setOnClickListener { currentInputConnection?.commitText(" ", 1) }
+        keyboard.delete.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    view.isPressed = true
+                    sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+                    main.postDelayed(deleting, 400)
                 }
-                setOnClickListener { sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL) }
-            })
-            addView(key(R.drawable.enter, "Enter", 1f).apply {
-                setOnClickListener { if (!sendDefaultEditorAction(true)) sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER) }
-            })
-        }
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(getColor(R.color.keyboard))
-            // The keyboard reaches under the navigation bar, where Android draws its own buttons.
-            setOnApplyWindowInsetsListener { view, insets ->
-                view.setPadding(6.dp, 10.dp, 6.dp, 6.dp + insets.getInsets(WindowInsets.Type.navigationBars()).bottom)
-                insets
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.isPressed = false
+                    main.removeCallbacks(deleting)
+                }
             }
-            addView(status, LinearLayout.LayoutParams(-1, 36.dp))
-            addView(FrameLayout(this@VoiceKeyboard).apply {
-                addView(mic, FrameLayout.LayoutParams(88.dp, 88.dp, Gravity.CENTER))
-            }, LinearLayout.LayoutParams(-1, 140.dp))
-            addView(keys, LinearLayout.LayoutParams(-1, 52.dp))
+            true
         }
-    }
-
-    private fun key(icon: Int, description: String, weight: Float) = ImageView(this).apply {
-        if (icon != 0) setImageResource(icon)
-        imageTintList = ColorStateList.valueOf(getColor(R.color.key_text))
-        scaleType = ImageView.ScaleType.CENTER
-        contentDescription = description
-        background = RippleDrawable(ColorStateList.valueOf(getColor(R.color.key_pressed)), GradientDrawable().apply {
-            cornerRadius = 10.dp.toFloat()
-            setColor(getColor(R.color.key))
-        }, null)
-        layoutParams = LinearLayout.LayoutParams(0, -1, weight).apply { setMargins(3.dp, 3.dp, 3.dp, 3.dp) }
+        keyboard.delete.setOnClickListener { sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL) }
+        keyboard.enter.setOnClickListener { if (!sendDefaultEditorAction(true)) sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER) }
+        return keyboard
     }
 
     private fun showPicker() = getSystemService(InputMethodManager::class.java).showInputMethodPicker()
@@ -149,6 +103,8 @@ class VoiceKeyboard : InputMethodService() {
     override fun onEvaluateInputViewShown() = true
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
+        // The appearance may have changed in Settings since the keyboard was last built.
+        if (keyboard.appearance != Choice(this).appearance) setInputView(onCreateInputView())
         showIdle()
         // Load the pack now, so the first word is not kept waiting.
         Choice(this).pack?.let { thread { Native.load(it) } }
@@ -168,10 +124,10 @@ class VoiceKeyboard : InputMethodService() {
     }
 
     private fun showIdle(message: String? = null) {
-        status.text = blocker() ?: message ?: "Tap or hold to speak"
-        mic.setImageResource(R.drawable.mic)
-        mic.contentDescription = "Dictate"
-        mic.animate().scaleX(1f).scaleY(1f).setDuration(150)
+        keyboard.status.text = blocker() ?: message ?: "Tap or hold to speak"
+        keyboard.voice.listening = false
+        keyboard.voice.level = 0f
+        keyboard.voice.contentDescription = "Dictate"
     }
 
     private fun pressMic() {
@@ -185,28 +141,28 @@ class VoiceKeyboard : InputMethodService() {
             startActivity(Intent(this, SettingsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return
         }
-        mic.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        keyboard.voice.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         pressStarted = true
         pressedAt = SystemClock.uptimeMillis()
         val before = currentInputConnection?.getTextBeforeCursor(1, 0)
         listening = Listening(if (before.isNullOrEmpty() || before.last().isWhitespace()) "" else " ").also { it.start() }
-        status.text = "Listening"
-        mic.setImageResource(R.drawable.stop)
-        mic.contentDescription = "Finish"
+        keyboard.status.text = "Listening"
+        keyboard.voice.listening = true
+        keyboard.voice.contentDescription = "Finish"
     }
 
     private fun releaseMic() {
         val current = listening ?: return
         if (!pressStarted || current.stopping) return
         // A long press was held to talk. A short one was a tap, which keeps listening.
-        if (SystemClock.uptimeMillis() - pressedAt > 400) finish(current) else status.text = "Listening. Tap to finish."
+        if (SystemClock.uptimeMillis() - pressedAt > 400) finish(current) else keyboard.status.text = "Listening. Tap to finish."
         pressStarted = false
     }
 
     private fun finish(current: Listening) {
         current.stopping = true
-        status.text = "Finishing"
-        mic.animate().scaleX(1f).scaleY(1f).setDuration(150)
+        keyboard.status.text = "Finishing"
+        keyboard.voice.working = true
     }
 
     private fun cancel() {
@@ -241,11 +197,12 @@ class VoiceKeyboard : InputMethodService() {
                     if (count <= 0) break
                     var power = 0f
                     for (index in 0 until count) power += block[index] * block[index]
-                    val scale = 1f + (sqrt(power / count) * 6f).coerceAtMost(0.3f)
+                    // The desktop app's level scale, which the bars are tuned for.
+                    val level = (sqrt(power / count) * 8f).coerceAtMost(1f)
                     val words = Native.push(recording, block, count)
                     main.post {
                         if (listening !== this || stopping) return@post
-                        mic.animate().scaleX(scale).scaleY(scale).setDuration(100)
+                        keyboard.voice.level = level
                         if (words != null) currentInputConnection?.setComposingText(space + words, 1)
                     }
                 }
@@ -263,6 +220,4 @@ class VoiceKeyboard : InputMethodService() {
             showIdle(error)
         }
     }
-
-    private val Int.dp get() = (this * resources.displayMetrics.density).toInt()
 }

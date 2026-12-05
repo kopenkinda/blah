@@ -4,29 +4,42 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Canvas
+import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.SpannableStringBuilder
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.view.Gravity
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
-/** Setup, a field to try the keyboard in, and the models. */
+/** Setup, a field to try the keyboard in, its appearance, and the models. */
 class SettingsActivity : Activity() {
     private lateinit var setup: LinearLayout
     private lateinit var models: LinearLayout
+    private val ink by lazy { obtainStyledAttributes(intArrayOf(android.R.attr.textColorPrimary)).run { getColor(0, 0).also { recycle() } } }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -37,6 +50,8 @@ class SettingsActivity : Activity() {
         models = column()
         setContentView(ScrollView(this).apply {
             fitsSystemWindows = true
+            // The page scrolls on under the keyboard, so Liquid Glass has something to frost here.
+            clipToPadding = false
             addView(column().apply {
                 setPadding(20.dp, 24.dp, 20.dp, 24.dp)
                 addView(text("Blah", 32f, bold = true))
@@ -44,6 +59,7 @@ class SettingsActivity : Activity() {
                 addView(setup)
                 // Outside `setup`, which is redrawn, so typing here is not interrupted.
                 addView(EditText(context).apply { hint = "Try it here" })
+                addView(appearance())
                 addView(models)
             })
         })
@@ -106,6 +122,46 @@ class SettingsActivity : Activity() {
         }
     }
 
+    /** The three looks, with a live preview of the chosen one. Built once, so the preview keeps playing. */
+    private fun appearance() = column().apply {
+        val choice = Choice(context)
+        val preview = FrameLayout(context).apply {
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) = outline.setRoundRect(0, 0, view.width, view.height, 20.dp.toFloat())
+            }
+        }
+        fun show() {
+            preview.removeAllViews()
+            preview.addView(Backdrop(context), FrameLayout.LayoutParams(-1, -1))
+            preview.addView(KeyboardView(context, choice.appearance, blurred = true).apply {
+                status.text = "Tap or hold to speak"
+                voice.pretend = true
+            })
+        }
+        addView(heading("Appearance"))
+        addView(RadioGroup(context).apply {
+            for (look in Appearance.entries) {
+                addView(RadioButton(context).apply {
+                    id = View.generateViewId()
+                    text = SpannableStringBuilder(look.title).append("\n").append(look.description, ForegroundColorSpan(ink and 0x00FFFFFF or 0xB3000000.toInt()), 0).apply {
+                        setSpan(RelativeSizeSpan(0.85f), look.title.length + 1, length, 0)
+                    }
+                    textSize = 16f
+                    setTextColor(ink)
+                    setPadding(8.dp, 8.dp, 0, 8.dp)
+                    isChecked = look == choice.appearance
+                    setOnClickListener {
+                        choice.appearance = look
+                        show()
+                    }
+                })
+            }
+        })
+        addView(preview, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 8.dp })
+        show()
+    }
+
     /** The languages to listen for in the pack in use. At least one stays checked. */
     private fun languages(pack: Pack, choice: Choice) = column().apply {
         setPadding(12.dp, 0, 0, 8.dp)
@@ -139,7 +195,7 @@ class SettingsActivity : Activity() {
     private fun text(label: String, size: Float, bold: Boolean = false, faint: Boolean = false) = TextView(this).apply {
         text = label
         textSize = size
-        setTextColor(getColor(R.color.key_text))
+        setTextColor(ink)
         if (bold) typeface = Typeface.DEFAULT_BOLD
         if (faint) alpha = 0.7f
     }
@@ -148,8 +204,24 @@ class SettingsActivity : Activity() {
         text = label
         setOnClickListener { run() }
     }
+}
 
-    private val Int.dp get() = (this * resources.displayMetrics.density).toInt()
+/** Stands in for an app behind the keyboard, so the glass preview has something to frost. */
+private class Backdrop(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val colors = listOf(android.R.color.system_accent1_400, android.R.color.system_accent3_400, android.R.color.system_accent2_300).map(context::getColor)
+
+    init {
+        setRenderEffect(RenderEffect.createBlurEffect(40f, 40f, Shader.TileMode.CLAMP))
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val spots = listOf(0.2f to 0.3f, 0.75f to 0.25f, 0.5f to 0.85f)
+        for ((color, spot) in colors.zip(spots)) {
+            paint.color = color
+            canvas.drawCircle(width * spot.first, height * spot.second, height * 0.35f, paint)
+        }
+    }
 }
 
 /** Downloads outlive the screen that started them, so leaving and coming back shows their progress. */

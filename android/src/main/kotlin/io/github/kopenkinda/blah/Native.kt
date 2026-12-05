@@ -74,6 +74,10 @@ class Choice(context: Context) {
         get() = prefs.getStringSet("languages", null).orEmpty()
         set(value) = prefs.edit().putStringSet("languages", value).apply()
 
+    var appearance: Appearance
+        get() = Appearance.entries.find { it.name == prefs.getString("appearance", null) } ?: Appearance.Android
+        set(value) = prefs.edit().putString("appearance", value.name).apply()
+
     fun use(pack: Pack?) {
         prefs.edit().putString("pack", pack?.id).putStringSet("languages", setOfNotNull(pack?.defaultLanguage)).apply()
     }
