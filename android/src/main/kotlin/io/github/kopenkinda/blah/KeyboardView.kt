@@ -55,6 +55,13 @@ class KeyboardView(context: Context, val appearance: Appearance, blurred: Boolea
         addView(LinearLayout(context).apply { listOf(switcher, space, delete, enter).forEach(::addView) }, LayoutParams(-1, 52.dp))
     }
 
+    // Android only sends insets when they change, so a keyboard rebuilt for a new appearance or
+    // dark mode would otherwise never hear about the navigation bar and sit under its buttons.
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        requestApplyInsets()
+    }
+
     private fun key(icon: Int, description: String, weight: Float, kind: Key) = ImageView(context).apply {
         if (icon != 0) setImageResource(icon)
         imageTintList = ColorStateList.valueOf(if (kind == Key.Action) skin.actionIcon else skin.icon)
