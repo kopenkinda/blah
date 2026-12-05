@@ -1,6 +1,6 @@
 [package]
 name = "blah-android"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2024"
 publish = false
 description = "The Android keyboard's native half: Blah's speech engine and model downloads, called from Kotlin."

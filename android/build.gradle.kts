@@ -13,9 +13,28 @@ android {
         // Android 12, for the system's wallpaper colors.
         minSdk = 31
         targetSdk = 37
-        versionCode = 1
-        versionName = "2.2.0"
+        versionCode = 2
+        versionName = "2.3.0"
         ndk { abiFilters += "arm64-v8a" }
+    }
+    signingConfigs {
+        val keystorePath = System.getenv("BLAH_KEYSTORE")
+        if (!keystorePath.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("BLAH_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("BLAH_KEY_ALIAS")
+                keyPassword = System.getenv("BLAH_KEY_PASSWORD")
+            }
+        }
+    }
+    buildTypes {
+        release {
+            // Keep JNI entry points intact and sign with a release keystore when provided,
+            // falling back to the debug key so release APKs remain directly installable.
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+        }
     }
 }
 
