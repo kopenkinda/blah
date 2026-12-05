@@ -45,9 +45,12 @@ class KeyboardView(context: Context, val appearance: Appearance, blurred: Boolea
         orientation = VERTICAL
         background = skin.keyboard()
         setPadding(6.dp, 10.dp, 6.dp, 6.dp)
-        // The keyboard reaches under the navigation bar, where Android draws its own buttons.
+        // The keyboard reaches under the navigation bar, where Android draws its own buttons. With
+        // gesture navigation the bar is only the swipe area, but the hide and switch buttons stand
+        // taller, in the tappable area, so the keys clear whichever is higher.
         setOnApplyWindowInsetsListener { view, insets ->
-            view.setPadding(6.dp, 10.dp, 6.dp, 6.dp + insets.getInsets(WindowInsets.Type.navigationBars()).bottom)
+            val bottom = maxOf(insets.getInsets(WindowInsets.Type.navigationBars()).bottom, insets.getInsets(WindowInsets.Type.tappableElement()).bottom)
+            view.setPadding(6.dp, 10.dp, 6.dp, 6.dp + bottom)
             insets
         }
         addView(status, LayoutParams(-1, 36.dp))
