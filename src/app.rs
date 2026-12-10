@@ -3,6 +3,7 @@
 
 use crate::dictation::{Event, Status};
 use crate::history::{self, Entry};
+use crate::keys;
 use crate::models::{self, Pack};
 use crate::platform;
 use crate::prefs::{DictationKey, Microphone, Prefs};
@@ -13,6 +14,30 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
+/// Only the dedicated test editor may receive dictation inside Blah's own process.
+pub static DICTATION_TEST_FOCUSED: AtomicBool = AtomicBool::new(false);
+
+pub fn can_dictate_to(target: i32) -> bool {
+    target != std::process::id() as i32 || DICTATION_TEST_FOCUSED.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn dictation_targets_settings_only_while_its_test_editor_is_focused() {
+        let own = std::process::id() as i32;
+        DICTATION_TEST_FOCUSED.store(false, Ordering::Release);
+        assert!(can_dictate_to(own.wrapping_add(1)));
+        assert!(!can_dictate_to(own));
+        DICTATION_TEST_FOCUSED.store(true, Ordering::Release);
+        assert!(can_dictate_to(own));
+        DICTATION_TEST_FOCUSED.store(false, Ordering::Release);
+        assert!(!can_dictate_to(own));
+    }
+}
+
 pub struct App {
     pub core: Core,
     pub ui: ui::State,
@@ -20,7 +45,10 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        App { core: Core::load(), ui: ui::State::default() }
+        App {
+            core: Core::load(),
+            ui: ui::State::default(),
+        }
     }
 }
 
@@ -40,13 +68,18 @@ pub struct Download {
 
 impl Download {
     pub fn new(id: &'static str, progress: f32) -> Self {
-        Download { id, progress, cancel: Arc::new(AtomicBool::new(false)) }
+        Download {
+            id,
+            progress,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
 /// Recording a new dictation key in Settings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeyCapture {
+    pub session: usize,
     /// The key held right now. Releasing it makes it the dictation key.
     pub candidate: Option<String>,
     /// A hint, or why the last press was not accepted.
@@ -77,6 +110,7 @@ pub struct Core {
     pub login: Login,
     /// Set while Settings records a new dictation key.
     pub key_capture: Option<KeyCapture>,
+    pub key_capture_slot: usize,
     /// A problem saving settings.
     pub save_error: Option<String>,
     /// Absent in headless runs, where nothing listens.
@@ -97,6 +131,7 @@ impl Core {
             history_error: None,
             login: Login::default(),
             key_capture: None,
+            key_capture_slot: 0,
             save_error: None,
             events: None,
             app: None,
@@ -124,6 +159,18 @@ impl Core {
         if let Some(app) = &self.app {
             app.open();
             app.focus();
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn toggle_settings(&mut self) {
+        if let Some(app) = self.app.clone() {
+            if app.is_visible() {
+                self.cancel_key_capture();
+                app.hide();
+            } else {
+                self.show_settings();
+            }
         }
     }
 
@@ -169,7 +216,12 @@ impl Core {
         if self.locked() || !self.installed.contains(&pack.id) {
             return;
         }
-        let language = language.and_then(|wanted| pack.languages.iter().map(|(code, _)| *code).find(|code| code.split('-').next() == Some(wanted)));
+        let language = language.and_then(|wanted| {
+            pack.languages
+                .iter()
+                .map(|(code, _)| *code)
+                .find(|code| code.split('-').next() == Some(wanted))
+        });
         self.change(|prefs| {
             prefs.model = pack.id.to_owned();
             prefs.languages = vec![language.unwrap_or(pack.default_language).to_owned()];
@@ -178,7 +230,9 @@ impl Core {
 
     /// Adds or removes a spoken language. The last one stays.
     pub fn toggle_language(&mut self, code: &str) {
-        let Some(pack) = self.selected_pack() else { return };
+        let Some(pack) = self.selected_pack() else {
+            return;
+        };
         if self.status.busy || !pack.languages.iter().any(|(known, _)| *known == code) {
             return;
         }
@@ -190,13 +244,20 @@ impl Core {
             } else {
                 prefs.languages.push(code.to_owned());
                 // Kept in the model's order, which is also the order shown.
-                prefs.languages.sort_by_key(|language| pack.languages.iter().position(|(known, _)| known == language));
+                prefs.languages.sort_by_key(|language| {
+                    pack.languages
+                        .iter()
+                        .position(|(known, _)| known == language)
+                });
             }
         });
     }
 
     pub fn download(&mut self, id: &str) {
-        let (Some(pack), None, Some(app)) = (models::pack(id), &self.download, self.app.clone()) else { return };
+        let (Some(pack), None, Some(app)) = (models::pack(id), &self.download, self.app.clone())
+        else {
+            return;
+        };
         let download = Download::new(pack.id, 0.0);
         let cancel = download.cancel.clone();
         self.download = Some(download);
@@ -264,7 +325,10 @@ impl Core {
 
     /// The microphone the next dictation will use.
     pub fn preferred_microphone(&self) -> Option<&Microphone> {
-        self.prefs.microphones.iter().find(|known| self.devices.iter().any(|device| device.id == known.id))
+        self.prefs
+            .microphones
+            .iter()
+            .find(|known| self.devices.iter().any(|device| device.id == known.id))
     }
 
     pub fn is_connected(&self, microphone: &Microphone) -> bool {
@@ -272,8 +336,16 @@ impl Core {
     }
 
     pub fn move_microphone(&mut self, index: usize, up: bool) {
-        let other = if up { index.checked_sub(1) } else { Some(index + 1) };
-        let Some(other) = other.filter(|&other| other < self.prefs.microphones.len() && index < self.prefs.microphones.len()) else { return };
+        let other = if up {
+            index.checked_sub(1)
+        } else {
+            Some(index + 1)
+        };
+        let Some(other) = other.filter(|&other| {
+            other < self.prefs.microphones.len() && index < self.prefs.microphones.len()
+        }) else {
+            return;
+        };
         if !self.status.busy {
             self.change(|prefs| prefs.microphones.swap(index, other));
         }
@@ -292,12 +364,17 @@ impl Core {
 
     fn refresh_login(&mut self) {
         let status = login_item_status();
-        self.login.enabled = matches!(status, LoginItemStatus::Enabled | LoginItemStatus::RequiresApproval);
+        self.login.enabled = matches!(
+            status,
+            LoginItemStatus::Enabled | LoginItemStatus::RequiresApproval
+        );
         self.login.needs_approval = status == LoginItemStatus::RequiresApproval;
     }
 
     pub fn set_launch_at_login(&mut self, enabled: bool) {
-        self.login.error = set_login_item(enabled).err().map(|error| format!("Could not change launch at login. {error:?}"));
+        self.login.error = set_login_item(enabled)
+            .err()
+            .map(|error| format!("Could not change launch at login. {error:?}"));
         self.refresh_login();
     }
 
@@ -308,33 +385,103 @@ impl Core {
         if self.status.busy || self.key_capture.is_some() {
             return;
         }
-        self.key_capture = Some(KeyCapture { candidate: None, message: Some("Press one key. Escape cancels.".into()) });
-        self.send(Event::CaptureKey(true));
+        self.key_capture = Some(KeyCapture {
+            session: 0,
+            candidate: None,
+            message: Some("Press a key or combination. Escape cancels.".into()),
+        });
+        let Some(events) = self.events.clone() else {
+            self.key_capture = None;
+            self.status.notice = Some(platform::CANNOT_LISTEN.into());
+            return;
+        };
+        let listening = keys::start(move |key| drop(events.send(Event::Key(key))));
+        if !listening {
+            self.key_capture = None;
+            self.status.notice = Some(platform::CANNOT_LISTEN.into());
+            return;
+        }
+        // The UI owns the capture state. The worker only receives the resulting Key events and
+        // never arms a second, competing capture session.
+        let session = keys::begin_capture();
+        self.key_capture.as_mut().unwrap().session = session;
+        #[cfg(debug_assertions)]
+        eprintln!("binding-capture: armed {session}");
+        self.send(Event::CaptureKey);
     }
 
     pub fn cancel_key_capture(&mut self) {
-        if self.key_capture.take().is_some() {
-            self.send(Event::CaptureKey(false));
+        if let Some(_capture) = self.key_capture.take() {
+            #[cfg(debug_assertions)]
+            eprintln!("binding-capture: cancelled {}", _capture.session);
+            keys::end_capture();
+            self.send(Event::CaptureKey);
         }
     }
 
     /// Called as the recording progresses, and with the key once one was chosen.
     pub fn key_captured(&mut self, capture: KeyCapture, chosen: Option<DictationKey>) {
-        if self.key_capture.is_none() {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "binding-capture: update {} chosen={} current={:?}",
+            capture.session,
+            chosen.is_some(),
+            self.key_capture.as_ref().map(|capture| capture.session)
+        );
+        if !self
+            .key_capture
+            .as_ref()
+            .is_some_and(|current| current.session == capture.session)
+        {
             return;
         }
         match chosen {
             Some(key) => {
                 self.key_capture = None;
-                self.change(|prefs| prefs.key = key);
+                keys::end_capture();
+                let mut key = key;
+                let slot = self.key_capture_slot;
+                key.toggle = self
+                    .prefs
+                    .binding(slot)
+                    .is_some_and(|current| current.toggle);
+                self.change(|prefs| {
+                    if let Some(current) = prefs.binding_mut(slot) {
+                        *current = key;
+                    }
+                });
             }
-            None => self.key_capture = Some(capture),
+            None => {
+                self.key_capture = Some(capture);
+            }
         }
     }
 
-    pub fn reset_key(&mut self) {
+    pub fn key_capture_cancelled(&mut self, session: usize) {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "binding-capture: cancel {session} current={:?}",
+            self.key_capture.as_ref().map(|capture| capture.session)
+        );
+        if self
+            .key_capture
+            .as_ref()
+            .is_some_and(|current| current.session == session)
+        {
+            self.cancel_key_capture();
+        }
+    }
+
+    pub fn reset_key(&mut self, slot: usize) {
         if !self.status.busy {
-            self.change(|prefs| prefs.key = DictationKey::standard());
+            self.change(|prefs| {
+                let key = prefs.binding_mut(slot);
+                if let Some(key) = key {
+                    let toggle = key.toggle;
+                    *key = DictationKey::standard();
+                    key.toggle = toggle;
+                }
+            });
         }
     }
 
@@ -369,7 +516,11 @@ impl Core {
             let _ = std::fs::create_dir_all(crate::prefs::data_dir());
             let _ = std::fs::write(history::path(), "");
         }
-        let opened = if reveal { tx.reveal_path(history::path()) } else { tx.open_path(history::path()) };
+        let opened = if reveal {
+            tx.reveal_path(history::path())
+        } else {
+            tx.open_path(history::path())
+        };
         if let Err(error) = opened {
             self.history_error = Some(format!("Could not open transcript history. {error:?}"));
         }

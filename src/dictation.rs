@@ -1,18 +1,18 @@
 //! Dictation itself: the key gesture, recording, transcription, and pasting. It runs on its
 //! own thread and hears everything as an `Event`, so none of its state is shared.
 //!
-//! Hold the key to record and release to paste. A quick double tap records hands-free until
-//! the next tap. Each recording is transcribed while the person speaks, and transcripts are
-//! pasted in the order they were spoken. With live input the words are typed as they are
-//! heard, and corrected when the model changes them.
+//! Hold the key to record and release to paste. An optional toggle mode starts on one press and
+//! stops on the next. Each recording is transcribed while the person speaks, and transcripts are
+//! pasted in the order they were spoken. With live input the words are typed as they are heard,
+//! and corrected when the model changes them.
 
 use crate::app::{App, Permission};
 use crate::clipboard::Clipboard;
 use crate::engine::{self, Engine, Transcript};
 use crate::history::{self, Entry};
 use crate::keys::{self, Key};
-use crate::platform::{self, Sounds};
 use crate::models;
+use crate::platform::{self, Sounds};
 use crate::prefs::{Microphone, Prefs, Sound};
 use crate::replacements::{self, Replacement};
 use crate::ui::indicator::{Indicator, Look, Phase};
@@ -39,8 +39,8 @@ pub enum Event {
     /// The settings window appeared: report microphones and permissions now.
     Refresh,
     RequestPermission(Permission),
-    /// Start or stop recording a new dictation key.
-    CaptureKey(bool),
+    /// The UI-owned binding capture state changed.
+    CaptureKey,
     PreviewSound(bool),
     PreviewIndicator,
     DismissNotice,
@@ -53,7 +53,10 @@ pub enum Event {
     /// The oldest waiting dictation is being pasted.
     Pasting,
     /// The oldest waiting dictation is done. With the history as written, if it changed.
-    Finished { notice: Option<String>, history: Option<Vec<Entry>> },
+    Finished {
+        notice: Option<String>,
+        history: Option<Vec<Entry>>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -115,7 +118,10 @@ struct Capture {
 impl Capture {
     fn stop(&self) {
         self.stream.stop();
-        *self.audio.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .audio
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
 
@@ -123,7 +129,14 @@ impl Capture {
 enum Output {
     /// The key went down: remember the clipboard.
     Prepare,
-    Job { transcript: Receiver<Transcript>, target: Option<i32>, replacements: Vec<Replacement>, model: String, cancelled: Arc<AtomicBool>, live: bool },
+    Job {
+        transcript: Receiver<Transcript>,
+        target: Option<i32>,
+        replacements: Vec<Replacement>,
+        model: String,
+        cancelled: Arc<AtomicBool>,
+        live: bool,
+    },
     PasteLast(Option<i32>),
 }
 
@@ -153,6 +166,7 @@ pub fn spawn(app: AppHandle<App>, indicator: Indicator, prefs: Prefs) -> Sender<
             gesture: None,
             capture: None,
             visible: false,
+            active_toggle: false,
             stop_sound: None,
             output,
             waiting: Vec::new(),
@@ -193,6 +207,8 @@ struct Dictation {
     capture: Option<Capture>,
     /// The recording is long enough to show and to count as a dictation.
     visible: bool,
+    /// Whether the current recording was started by a toggle binding.
+    active_toggle: bool,
     /// The stop sound owed because the start sound played.
     stop_sound: Option<Sound>,
     output: Sender<Output>,
@@ -214,7 +230,12 @@ impl Dictation {
         loop {
             // Permissions and microphones change outside the app, so they are polled: every
             // second while something is missing or Settings is open, rarely otherwise.
-            let interval = Duration::from_secs(if self.permissions.all() && !self.app.is_visible() { 10 } else { 1 });
+            let interval =
+                Duration::from_secs(if self.permissions.all() && !self.app.is_visible() {
+                    10
+                } else {
+                    1
+                });
             if checked.elapsed() >= interval {
                 checked = Instant::now();
                 self.check_system();
@@ -222,7 +243,10 @@ impl Dictation {
             self.check_timers();
             self.publish();
             let mut wake = checked + interval;
-            for due in [self.gesture, self.notice_until, self.preview_until].into_iter().flatten() {
+            for due in [self.gesture, self.notice_until, self.preview_until]
+                .into_iter()
+                .flatten()
+            {
                 wake = wake.min(due);
             }
             if self.capture.is_some() {
@@ -246,7 +270,11 @@ impl Dictation {
 
     fn handle(&mut self, event: Event) {
         match event {
-            Event::Key(Key::Press { at, target }) => self.press(at, target),
+            Event::Key(Key::Press {
+                at,
+                target,
+                toggle,
+            }) => self.press(at, target, toggle),
             Event::Key(Key::Release { at }) => self.release(at),
             Event::Key(Key::Chord) => {
                 if matches!(self.mode, Mode::Held | Mode::Waiting) {
@@ -261,26 +289,33 @@ impl Dictation {
                 }
             }
             Event::Key(Key::Captured(capture, chosen)) => {
-                self.capturing_key = chosen.is_none();
-                self.app.update(move |app, _| app.core.key_captured(capture, chosen));
+                self.capturing_key = keys::is_capturing();
+                self.app
+                    .update(move |app, _| app.core.key_captured(capture, chosen));
             }
-            Event::Key(Key::CaptureCancelled) => {
-                self.capturing_key = false;
-                self.app.update(|app, _| app.core.cancel_key_capture());
+            Event::Key(Key::CaptureCancelled { session }) => {
+                self.capturing_key = keys::is_capturing();
+                self.app
+                    .update(move |app, _| app.core.key_capture_cancelled(session));
             }
-            Event::CaptureKey(on) => {
-                self.capturing_key = on && self.capture.is_none();
+            Event::CaptureKey => {
+                // The UI may already have cancelled and started a newer session before this
+                // notification arrives. Never stop that newer capture using an older message.
+                self.capturing_key = keys::is_capturing() && self.capture.is_none();
                 self.sync_keys();
-                if on && !self.listening {
+                if self.capturing_key && !self.listening {
                     self.capturing_key = false;
-                    self.app.update(|app, _| app.core.cancel_key_capture());
+                    if let Some(session) = keys::capture_session() {
+                        self.app
+                            .update(move |app, _| app.core.key_capture_cancelled(session));
+                    }
                     self.set_notice(platform::CANNOT_LISTEN);
                 }
             }
             Event::Prefs(prefs) => {
                 self.prefs = *prefs;
                 keys::TYPES_WHILE_HELD.store(self.prefs.live, Ordering::Relaxed);
-                keys::set_key(self.prefs.key.code);
+                keys::set_bindings(self.prefs.bindings());
                 // A changed setting is also the way to retry a model that failed to load.
                 self.model_error = None;
                 self.load_model();
@@ -288,11 +323,17 @@ impl Dictation {
             Event::RequestPermission(permission) => platform::request(permission),
             Event::PreviewSound(starting) => {
                 if self.capture.is_none() {
-                    let (sound, volume) = if starting { (self.prefs.start_sound, self.prefs.start_volume) } else { (self.prefs.stop_sound, self.prefs.stop_volume) };
+                    let (sound, volume) = if starting {
+                        (self.prefs.start_sound, self.prefs.start_volume)
+                    } else {
+                        (self.prefs.stop_sound, self.prefs.stop_volume)
+                    };
                     self.sounds.play(sound, volume);
                 }
             }
-            Event::PreviewIndicator => self.preview_until = Some(Instant::now() + Duration::from_secs(6)),
+            Event::PreviewIndicator => {
+                self.preview_until = Some(Instant::now() + Duration::from_secs(6))
+            }
             Event::DismissNotice => (self.notice, self.notice_until) = (None, None),
             Event::PasteLast(target) => {
                 if self.capture.is_none() && self.waiting.is_empty() {
@@ -331,7 +372,9 @@ impl Dictation {
                     self.set_notice(&notice);
                 }
                 if let Some(history) = history {
-                    self.app.update(move |app, _| (app.core.history, app.core.history_error) = (history, None));
+                    self.app.update(move |app, _| {
+                        (app.core.history, app.core.history_error) = (history, None)
+                    });
                 }
             }
             Event::Refresh | Event::Quit => {}
@@ -340,32 +383,39 @@ impl Dictation {
 
     // The key gesture
 
-    fn press(&mut self, at: f64, target: Option<i32>) {
+    fn press(&mut self, at: f64, target: Option<i32>, toggle: bool) {
         match self.mode {
+            Mode::Idle if self.capture.is_none() && self.engine.is_some() => {
+                if self.waiting.len() >= QUEUE_LIMIT {
+                    self.set_notice("Let the queued dictations finish before recording again.");
+                } else {
+                    self.start(at, target, toggle);
+                }
+            }
+            Mode::Idle => {}
+            Mode::Held if self.active_toggle => self.finish(),
             Mode::Locked => self.finish(),
             Mode::Waiting => {
-                if (0.0..=DOUBLE_TAP).contains(&(at - self.released_at)) {
+                if self.active_toggle {
+                    self.finish();
+                } else if (0.0..=DOUBLE_TAP).contains(&(at - self.released_at)) {
                     self.mode = Mode::Locked;
                     self.gesture = None;
                     self.show_capture();
                 } else {
                     // A late press is a new dictation, not the second half of a double tap.
                     self.discard();
-                    self.start(at, target);
+                    self.start(at, target, toggle);
                 }
             }
-            Mode::Idle if self.capture.is_none() && self.engine.is_some() => {
-                if self.waiting.len() >= QUEUE_LIMIT {
-                    self.set_notice("Let the queued dictations finish before recording again.");
-                } else {
-                    self.start(at, target);
-                }
-            }
-            Mode::Idle | Mode::Held => {}
+            Mode::Held => {}
         }
     }
 
     fn release(&mut self, at: f64) {
+        if self.active_toggle {
+            return;
+        }
         if self.mode != Mode::Held {
             return;
         }
@@ -394,7 +444,9 @@ impl Dictation {
         if self.preview_until.is_some_and(|due| due <= now) {
             self.preview_until = None;
         }
-        if let Some(AudioInputState::DeviceLost(_)) = self.capture.as_ref().map(|capture| capture.stream.state()) {
+        if let Some(AudioInputState::DeviceLost(_)) =
+            self.capture.as_ref().map(|capture| capture.stream.state())
+        {
             self.discard();
             self.set_notice("The microphone was disconnected. Try recording again.");
         }
@@ -402,36 +454,71 @@ impl Dictation {
 
     // Recording
 
-    fn start(&mut self, at: f64, target: Option<i32>) {
-        let Some(engine) = self.engine.clone() else { return };
+    fn start(&mut self, at: f64, target: Option<i32>, toggle: bool) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
         (self.notice, self.notice_until) = (None, None);
         // The clipboard is read while the person speaks, so it does not delay the paste.
         let _ = self.output.send(Output::Prepare);
         let devices = microphones();
-        let wanted = self.prefs.microphones.iter().find(|known| devices.iter().any(|device| device.id == known.id));
+        let wanted = self
+            .prefs
+            .microphones
+            .iter()
+            .find(|known| devices.iter().any(|device| device.id == known.id));
         let Some(microphone) = wanted.or(devices.first()).cloned() else {
-            return self.set_notice("No microphone is available. Connect a microphone and try again.");
+            return self
+                .set_notice("No microphone is available. Connect a microphone and try again.");
         };
-        // Live input needs an app to type into.
-        let live = self.prefs.live && target.is_some_and(|target| target != std::process::id() as i32);
-        let (audio, transcript) = engine::transcribe(engine.clone(), self.prefs.languages.clone(), live);
+        // Blah's own window is a target only while its test editor has focus.
+        let live = self.prefs.live && target.is_some_and(crate::app::can_dictate_to);
+        let (audio, transcript) =
+            engine::transcribe(engine.clone(), self.prefs.languages.clone(), live);
         let audio = Arc::new(Mutex::new(Some(audio)));
         let (sink, level) = (audio.clone(), self.indicator.level().clone());
-        let config = AudioInputConfig::new(engine::SAMPLE_RATE, 1).device_id(microphone.id).on_samples(move |samples| {
-            let energy: f32 = samples.iter().map(|sample| sample * sample).sum();
-            level.set(((energy / samples.len().max(1) as f32).sqrt() * 8.0).min(1.0));
-            if let Some(audio) = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
-                let _ = audio.send(samples.to_vec());
-            }
-        });
+        let config = AudioInputConfig::new(engine::SAMPLE_RATE, 1)
+            .device_id(microphone.id)
+            .on_samples(move |samples| {
+                let energy: f32 = samples.iter().map(|sample| sample * sample).sum();
+                level.set(((energy / samples.len().max(1) as f32).sqrt() * 8.0).min(1.0));
+                if let Some(audio) = sink
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_ref()
+                {
+                    let _ = audio.send(samples.to_vec());
+                }
+            });
         match AudioInputStream::open(config) {
             Ok(stream) => {
-                self.capture = Some(Capture { stream, audio, transcript: Some(transcript), live, target, cancelled: Arc::new(AtomicBool::new(false)), model: engine.id.clone() });
-                self.mode = Mode::Held;
+                self.capture = Some(Capture {
+                    stream,
+                    audio,
+                    transcript: Some(transcript),
+                    live,
+                    target,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    model: engine.id.clone(),
+                });
+                self.mode = if toggle {
+                    Mode::Locked
+                } else {
+                    Mode::Held
+                };
+                self.active_toggle = toggle;
                 self.pressed_at = at;
-                self.gesture = Some(Instant::now() + Duration::from_secs_f64(TAP));
+                if toggle {
+                    self.gesture = None;
+                    self.show_capture();
+                } else {
+                    self.gesture = Some(Instant::now() + Duration::from_secs_f64(TAP));
+                }
             }
-            Err(error) => self.set_notice(&format!("Could not record from {}. {error}", microphone.name)),
+            Err(error) => self.set_notice(&format!(
+                "Could not record from {}. {error}",
+                microphone.name
+            )),
         }
     }
 
@@ -441,8 +528,11 @@ impl Dictation {
         self.preview_until = None;
         if !self.visible {
             self.visible = true;
-            self.stop_sound = Some(self.prefs.stop_sound);
-            self.sounds.play(self.prefs.start_sound, self.prefs.start_volume);
+            if self.prefs.key_sounds {
+                self.stop_sound = Some(self.prefs.stop_sound);
+                self.sounds
+                    .play(self.prefs.start_sound, self.prefs.start_volume);
+            }
             // A live recording is typed from now on, so it is queued while it still records.
             if self.capture.as_ref().is_some_and(|capture| capture.live) {
                 self.queue();
@@ -452,15 +542,32 @@ impl Dictation {
 
     /// Hands the recording's words to the thread that pastes, once.
     fn queue(&mut self) {
-        let Some(capture) = &mut self.capture else { return };
-        let Some(transcript) = capture.transcript.take() else { return };
+        let Some(capture) = &mut self.capture else {
+            return;
+        };
+        let Some(transcript) = capture.transcript.take() else {
+            return;
+        };
         self.waiting.push(capture.cancelled.clone());
-        let (target, cancelled, model, live) = (capture.target, capture.cancelled.clone(), capture.model.clone(), capture.live);
-        let _ = self.output.send(Output::Job { transcript, target, replacements: self.prefs.replacements.clone(), model, cancelled, live });
+        let (target, cancelled, model, live) = (
+            capture.target,
+            capture.cancelled.clone(),
+            capture.model.clone(),
+            capture.live,
+        );
+        let _ = self.output.send(Output::Job {
+            transcript,
+            target,
+            replacements: self.prefs.replacements.clone(),
+            model,
+            cancelled,
+            live,
+        });
     }
 
     fn end_gesture(&mut self) -> Option<Sound> {
-        (self.mode, self.gesture, self.visible) = (Mode::Idle, None, false);
+        (self.mode, self.gesture, self.visible, self.active_toggle) =
+            (Mode::Idle, None, false, false);
         self.indicator.level().set(0.0);
         self.stop_sound.take()
     }
@@ -468,7 +575,9 @@ impl Dictation {
     /// Ends the recording and queues it to be pasted.
     fn finish(&mut self) {
         self.queue();
-        let Some(capture) = self.capture.take() else { return };
+        let Some(capture) = self.capture.take() else {
+            return;
+        };
         let sound = self.end_gesture();
         let events = self.events.clone();
         std::thread::spawn(move || {
@@ -492,7 +601,12 @@ impl Dictation {
     fn cancel(&mut self) {
         if self.capture.is_some() {
             self.discard();
-        } else if let Some(cancelled) = self.waiting.iter().rev().find(|cancelled| !cancelled.load(Ordering::Relaxed)) {
+        } else if let Some(cancelled) = self
+            .waiting
+            .iter()
+            .rev()
+            .find(|cancelled| !cancelled.load(Ordering::Relaxed))
+        {
             cancelled.store(true, Ordering::Relaxed);
         }
     }
@@ -501,7 +615,13 @@ impl Dictation {
 
     fn load_model(&mut self) {
         let wanted = &self.prefs.model;
-        if self.loading.is_some() || self.capture.is_some() || self.engine.as_ref().is_some_and(|engine| &engine.id == wanted) {
+        if self.loading.is_some()
+            || self.capture.is_some()
+            || self
+                .engine
+                .as_ref()
+                .is_some_and(|engine| &engine.id == wanted)
+        {
             return;
         }
         self.engine = None;
@@ -531,17 +651,14 @@ impl Dictation {
     /// Runs the key tap exactly while it can do something.
     fn sync_keys(&mut self) {
         let wanted = self.permissions.all() && (self.engine.is_some() || self.capturing_key);
-        if wanted && !self.listening {
+        if wanted && (!self.listening || !keys::is_listening()) {
             let events = self.events.clone();
             self.listening = keys::start(move |key| drop(events.send(Event::Key(key))));
-            keys::set_key(self.prefs.key.code);
+            keys::set_bindings(self.prefs.bindings());
         } else if !wanted && self.listening {
             self.discard();
             keys::stop();
             self.listening = false;
-        }
-        if self.listening {
-            keys::capture_key(self.capturing_key);
         }
     }
 
@@ -549,18 +666,34 @@ impl Dictation {
 
     fn set_notice(&mut self, notice: &str) {
         self.notice = Some(notice.to_owned());
-        self.notice_until = Some(Instant::now() + Duration::from_secs(if notice == NO_SPEECH { 3 } else { 8 }));
+        self.notice_until =
+            Some(Instant::now() + Duration::from_secs(if notice == NO_SPEECH { 3 } else { 8 }));
     }
 
     fn publish(&mut self) {
         self.sync_keys();
         let recording = self.capture.is_some();
-        keys::ESCAPE_CANCELS.store(recording || self.waiting.iter().any(|cancelled| !cancelled.load(Ordering::Relaxed)), Ordering::Relaxed);
+        keys::ESCAPE_CANCELS.store(
+            recording
+                || self
+                    .waiting
+                    .iter()
+                    .any(|cancelled| !cancelled.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
         let ready = self.engine.is_some();
         let text = if self.visible {
-            if self.mode == Mode::Locked { "Recording hands-free" } else { "Listening" }
+            if self.mode == Mode::Locked {
+                "Recording hands-free"
+            } else {
+                "Listening"
+            }
         } else if !self.waiting.is_empty() {
-            if self.pasting { "Pasting" } else { "Transcribing" }
+            if self.pasting {
+                "Pasting"
+            } else {
+                "Transcribing"
+            }
         } else if self.loading.is_some() {
             "Loading the model"
         } else if ready && self.permissions.all() {
@@ -584,9 +717,17 @@ impl Dictation {
         }
 
         let phase = if self.visible {
-            Some(if self.mode == Mode::Locked { Phase::HandsFree } else { Phase::Listening })
+            Some(if self.mode == Mode::Locked {
+                Phase::HandsFree
+            } else {
+                Phase::Listening
+            })
         } else if !self.waiting.is_empty() {
-            Some(if self.pasting { Phase::Pasting } else { Phase::Transcribing })
+            Some(if self.pasting {
+                Phase::Pasting
+            } else {
+                Phase::Transcribing
+            })
         } else if self.notice.is_some() && self.notice_until.is_some() {
             Some(Phase::Notice)
         } else if self.preview_until.is_some() {
@@ -618,8 +759,14 @@ impl Dictation {
 fn microphones() -> Vec<Microphone> {
     rune::list_audio_input_devices()
         .into_iter()
-        .filter(|device| !device.id.starts_with("CADefaultDeviceAggregate") && !device.name.starts_with("CADefaultDeviceAggregate"))
-        .map(|device| Microphone { id: device.id, name: device.name })
+        .filter(|device| {
+            !device.id.starts_with("CADefaultDeviceAggregate")
+                && !device.name.starts_with("CADefaultDeviceAggregate")
+        })
+        .map(|device| Microphone {
+            id: device.id,
+            name: device.name,
+        })
         .collect()
 }
 
@@ -645,19 +792,37 @@ fn paste_loop(jobs: Receiver<Output>, events: Sender<Event>) {
         match job {
             Output::Prepare => clipboard.prepare(),
             Output::PasteLast(target) => {
-                let Some(entry) = history::load().ok().and_then(|mut entries| entries.pop()) else { continue };
+                let Some(entry) = history::load().ok().and_then(|mut entries| entries.pop()) else {
+                    continue;
+                };
                 // The menu needs a moment to close before Command-V is sent.
                 std::thread::sleep(Duration::from_millis(100));
                 let _ = clipboard.paste(&entry.text, target, &AtomicBool::new(false));
             }
-            Output::Job { transcript, target, replacements, model, cancelled, live } => {
+            Output::Job {
+                transcript,
+                target,
+                replacements,
+                model,
+                cancelled,
+                live,
+            } => {
                 // A live dictation holds this thread for as long as it records, so the
                 // clipboard of the paste before it is put back first.
                 if let Some(due) = clipboard.restore_at().filter(|_| live) {
                     std::thread::sleep(due.saturating_duration_since(Instant::now()));
                     clipboard.restore();
                 }
-                let (notice, history) = paste(&mut clipboard, &events, transcript, target.filter(|_| live), target, &replacements, &model, &cancelled);
+                let (notice, history) = paste(
+                    &mut clipboard,
+                    &events,
+                    transcript,
+                    target.filter(|_| live),
+                    target,
+                    &replacements,
+                    &model,
+                    &cancelled,
+                );
                 let _ = events.send(Event::Finished { notice, history });
             }
         }
@@ -684,7 +849,10 @@ impl Typed {
             self.input = input;
         }
         // Erasing and typing are only right where the text was typed and the caret still is.
-        let moved = input != self.input || platform::frontmost_app() != Some(target) || !platform::can_paste();
+        let moved = input != self.input
+            || platform::frontmost_app() != Some(target)
+            || !crate::app::can_dictate_to(target)
+            || !platform::can_paste();
         let (erase, rest) = change(&self.text, text);
         if moved || ((erase > 0 || !rest.is_empty()) && !platform::type_text(target, erase, rest)) {
             self.target = None;
@@ -696,15 +864,33 @@ impl Typed {
 
 /// How to turn `typed` into `text`: the characters to erase from its end, and what to type.
 fn change<'a>(typed: &str, text: &'a str) -> (usize, &'a str) {
-    let same: usize = typed.chars().zip(text.chars()).take_while(|(typed, wanted)| typed == wanted).map(|(shared, _)| shared.len_utf8()).sum();
+    let same: usize = typed
+        .chars()
+        .zip(text.chars())
+        .take_while(|(typed, wanted)| typed == wanted)
+        .map(|(shared, _)| shared.len_utf8())
+        .sum();
     (typed[same..].chars().count(), &text[same..])
 }
 
 /// Returns a problem to show, and the history if this dictation was added to it. With `live`,
 /// the words are typed into that app as they arrive.
-fn paste(clipboard: &mut Clipboard, events: &Sender<Event>, heard: Receiver<Transcript>, live: Option<i32>, target: Option<i32>, replacements: &[Replacement], model: &str, cancelled: &AtomicBool) -> (Option<String>, Option<Vec<Entry>>) {
+fn paste(
+    clipboard: &mut Clipboard,
+    events: &Sender<Event>,
+    heard: Receiver<Transcript>,
+    live: Option<i32>,
+    target: Option<i32>,
+    replacements: &[Replacement],
+    model: &str,
+    cancelled: &AtomicBool,
+) -> (Option<String>, Option<Vec<Entry>>) {
     let stopped = || cancelled.load(Ordering::Relaxed);
-    let mut typed = Typed { target: live, text: String::new(), input: keys::OTHER_INPUT.load(Ordering::Relaxed) };
+    let mut typed = Typed {
+        target: live,
+        text: String::new(),
+        input: keys::OTHER_INPUT.load(Ordering::Relaxed),
+    };
     let transcript = loop {
         // Looked at often, so Escape takes the words back at once instead of when the model is done.
         match heard.recv_timeout(Duration::from_millis(50)) {
@@ -725,7 +911,9 @@ fn paste(clipboard: &mut Clipboard, events: &Sender<Event>, heard: Receiver<Tran
     let problem = if stopped() {
         Some(None)
     } else if transcript.samples < engine::SAMPLE_RATE as usize / 5 {
-        Some(Some("Recording was too short. Hold the key a little longer.".into()))
+        Some(Some(
+            "Recording was too short. Hold the key a little longer.".into(),
+        ))
     } else if transcript.text.is_empty() {
         Some(Some(NO_SPEECH.into()))
     } else {
@@ -739,10 +927,11 @@ fn paste(clipboard: &mut Clipboard, events: &Sender<Event>, heard: Receiver<Tran
     let _ = events.send(Event::Pasting);
     let duration = transcript.samples as f64 / engine::SAMPLE_RATE as f64;
     // A transcript that cannot be saved is still pasted, and stays on the clipboard.
-    let (history, notice) = match history::append(Entry::new(transcript.text, text.clone(), model, duration)) {
-        Ok(entries) => (Some(entries), None),
-        Err(error) => (None, Some(error)),
-    };
+    let (history, notice) =
+        match history::append(Entry::new(transcript.text, text.clone(), model, duration)) {
+            Ok(entries) => (Some(entries), None),
+            Err(error) => (None, Some(error)),
+        };
     // Escape may have come while the history was written.
     if stopped() {
         typed.set("");
